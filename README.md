@@ -23,6 +23,12 @@ keeps blocking), with an optional **Block / Allow popup** for desktops.
 | [FireHOL level 2](https://iplists.firehol.org/?ipset=firehol_level2) | attacks seen in the last 48 hours | off | – |
 | Team Cymru full bogons IPv6 | unallocated IPv6 space (~160,000 entries) | off | – |
 | [Hagezi TIF IPs](https://github.com/hagezi/dns-blocklists#tif) | IPs from the Hagezi threat intelligence feeds (~35k) | on | – |
+| [IPsum level 3](https://github.com/stamparm/ipsum) | IPs on 3 or more public blacklists (~17k) | on | – |
+| [Binary Defense](https://www.binarydefense.com/banlist.txt) | Artillery threat intelligence ban list | on | – |
+| [C2IntelFeeds](https://github.com/drb-ra/C2IntelFeeds) IPs | Cobalt Strike and other C2 servers, last 30 days | on | – |
+| [Botvrij.eu](https://www.botvrij.eu/) | malicious destination IPs from MISP | on | – |
+| [Threatview.io](https://threatview.io/) | high-confidence malicious IPs | off | – |
+| [Tor exit nodes](https://check.torproject.org/torbulkexitlist) | policy choice: block traffic to/from Tor exits | off | – |
 | [abuse.ch SSLBL](https://sslbl.abuse.ch/) | malicious TLS infrastructure: **retired, currently empty** | off | – |
 
 **Domain feeds** (rule `001-threatfeed-block-domains`):
@@ -35,6 +41,9 @@ keeps blocking), with an optional **Block / Allow popup** for desktops.
 | [OpenPhish](https://openphish.com/) | active phishing sites | on | – |
 | Hagezi TIF medium | larger version (~400k) | on | – |
 | [Phishing Army](https://phishing.army/) | phishing domains (~150k) | on | – |
+| [C2IntelFeeds](https://github.com/drb-ra/C2IntelFeeds) domains | C2 domains, last 30 days, abused platforms filtered | on | – |
+| [CERT Polska](https://cert.pl/en/warning-list/) | phishing and scam domains (~130k, mostly already in Phishing Army) | off | – |
+| [Phishing.Database](https://github.com/mitchellkrogza/Phishing.Database) | active phishing domains (~390k, more false positives) | off | – |
 
 A feed whose key is not set is skipped automatically. Notes:
 * **Private ranges are always removed.** FireHOL and the bogon lists contain
