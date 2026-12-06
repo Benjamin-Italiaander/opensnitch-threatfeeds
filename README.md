@@ -104,6 +104,36 @@ You can add your own feeds too (see [Configuration](#configuration)).
 * Everything else keeps working: on a headless server, OpenSnitch's
   `DefaultAction` (normally `allow`) applies to all other traffic.
 
+## Merged list (duplicates removed)
+
+Many feeds overlap: on a test machine the feeds held 98,386 IP/network entries
+and 726,269 domains, but only 61,306 and 518,805 after removing duplicates.
+Every update therefore also builds one merged list in
+`/etc/opensnitchd/threatfeeds/merged/`:
+
+| File | Contents |
+|---|---|
+| `merged/ips/all.txt`, `merged/nets/all.txt`, `merged/domains/all.txt` | what OpenSnitch loads in `merged` mode |
+| `merged/blocklist.txt` | all IPs and networks of all feeds, one per line, deduplicated |
+| `merged/domainlist.txt` | all domains of all feeds, one per line, deduplicated |
+
+When merging, duplicates are removed, single IPs inside a listed network are
+dropped, and overlapping or adjacent networks are combined.
+
+**Choose what OpenSnitch loads** with `list_mode` in the config (or
+`install.sh --list-mode`):
+
+* `"merged"` (default): one deduplicated list per type. Uses less memory
+  (207 → 147 MB with all default feeds on the test machine).
+* `"per-feed"`: every feed's list file is loaded separately, as in earlier
+  versions.
+
+Which feeds go into the merged list is set as usual with `feeds` /
+`domain_feeds`. The per-feed files stay in place either way, so `check`,
+`status` and the popup still show which feed listed an address.
+`sudo opensnitch-threatfeeds merge` rebuilds the merged list without
+downloading anything.
+
 ## Install
 
 Requirements: Linux with systemd and Python 3.8+. The installer installs
@@ -169,6 +199,7 @@ Re-running the installer keeps your config, key and exceptions.
 | `--otx-key-file FILE` | AlienVault OTX API key (or env `OTX_API_KEY`) |
 | `--greynoise-url-file FILE` | your GreyNoise Block list URL (or env `GREYNOISE_BLOCK_URL`) |
 | `--enable FEED` / `--disable FEED` | toggle feeds, e.g. `--enable dshield` (repeatable) |
+| `--list-mode merged\|per-feed` | load the merged, deduplicated list (default) or every feed list separately |
 | `--desktop USER` | also install the Block/Allow popup for a desktop user |
 | `--no-opensnitch-install` | fail instead of installing OpenSnitch |
 | `--no-update` | don't download the feeds now; the timer will do it |
@@ -192,6 +223,7 @@ own key (free at <https://auth.abuse.ch/>).
 ```bash
 opensnitch-threatfeeds status                # feeds, counts, last update, rules, timer
 sudo opensnitch-threatfeeds update           # refresh now
+sudo opensnitch-threatfeeds merge            # rebuild the merged list only
 opensnitch-threatfeeds check 1.2.3.4         # which feed lists this IP? (exit code 3 = listed)
 opensnitch-threatfeeds check evil.example    # ... or this domain
 sudo opensnitch-threatfeeds allow 1.2.3.4                          # exception for all programs
@@ -228,7 +260,8 @@ journalctl -u opensnitch-threatfeeds-update  # update log
      "url": "https://example.com/blocklist.txt", "format": "plain"}
   ],
   "exclude": ["203.0.113.0/24"],
-  "exclude_domains": ["intranet.example.com"]
+  "exclude_domains": ["intranet.example.com"],
+  "list_mode": "merged"
 }
 ```
 

@@ -5,6 +5,7 @@ OpenPhish, ...) using OpenSnitch "lists" rules.
 
 Commands:
   update                 download the feeds, write the lists, ensure the block rules exist
+  merge                  rebuild the merged (deduplicated) lists from the per-feed lists
   status                 show feeds, rules, timer and daemon state
   check X                show which feeds list an IP or domain and which exception rules apply
   allow X [--process P]  add an exception for an IP or domain (optionally only for one program)
@@ -248,6 +249,9 @@ DEFAULT_CONFIG = {
     "custom_feeds": [],
     "exclude": [],
     "exclude_domains": [],
+    # "merged": OpenSnitch loads one deduplicated list per type (less memory).
+    # "per-feed": OpenSnitch loads every feed's list file separately.
+    "list_mode": "merged",
 }
 
 
@@ -285,6 +289,21 @@ def nets_dir():
 
 def domains_dir():
     return os.path.join(LISTS_DIR, "domains")
+
+
+def merged_dir():
+    return os.path.join(LISTS_DIR, "merged")
+
+
+LIST_MODES = ("merged", "per-feed")
+
+
+def list_mode(cfg):
+    mode = cfg.get("list_mode", "merged")
+    if mode not in LIST_MODES:
+        log(f"[warn] unknown list_mode {mode!r} (use {' or '.join(LIST_MODES)}); using merged")
+        mode = "merged"
+    return mode
 
 
 def load_config(create=False):
@@ -567,23 +586,31 @@ def repair_block_rule(fpath, operand, path):
         rule["operator"] = {"type": "lists", "operand": operand, "sensitive": False,
                             "data": path, "list": []}
         write_file_inplace(fpath, json.dumps(rule, indent=2) + "\n")
-        log(f"[WARN] {os.path.basename(fpath)} had been changed ({wrong}) - restored to deny. "
-            "Manage exceptions with 'opensnitch-threatfeeds allow', not by editing this rule.")
+        if list(wrong) == ["operator"] and op.get("type") == "lists" and op.get("operand") == operand:
+            log(f"[mode] {os.path.basename(fpath)} now loads {path}")
+        else:
+            log(f"[WARN] {os.path.basename(fpath)} had been changed ({wrong}) - restored to deny. "
+                "Manage exceptions with 'opensnitch-threatfeeds allow', not by editing this rule.")
     if not rule.get("enabled", True):
         log(f"[WARN] {os.path.basename(fpath)} is DISABLED - these threat feeds are NOT blocking")
 
 
-def block_rules():
+def block_rules(cfg=None):
+    """(suffix, operand, directory the rule loads) - per-feed dirs or the merged ones."""
+    if list_mode(cfg or load_config()) == "merged":
+        m = merged_dir()
+        return (("ips", "lists.ips", os.path.join(m, "ips")), ("nets", "lists.nets", os.path.join(m, "nets")),
+                ("domains", "lists.domains", os.path.join(m, "domains")))
     return (("ips", "lists.ips", ips_dir()), ("nets", "lists.nets", nets_dir()),
             ("domains", "lists.domains", domains_dir()))
 
 
-def ensure_block_rules():
+def ensure_block_rules(cfg=None):
     rdir = rules_dir()
     if not os.path.isdir(rdir):
         die(f"OpenSnitch rules directory {rdir} does not exist - is OpenSnitch installed?")
     now = datetime.now(timezone.utc).isoformat()
-    for suffix, operand, path in block_rules():
+    for suffix, operand, path in block_rules(cfg):
         name = f"{BLOCK_PREFIX}-{suffix}"
         fpath = os.path.join(rdir, name + ".json")
         if os.path.exists(fpath):
@@ -737,7 +764,8 @@ def cmd_update(args):
                 os.remove(os.path.join(d, fn))
                 log(f"[off]  removed stale list {os.path.join(d, fn)}")
     failures += update_domains(cfg, stamp)
-    ensure_block_rules()
+    write_merged()
+    ensure_block_rules(cfg)
     return 1 if failures else 0
 
 
@@ -869,6 +897,72 @@ def domain_feeds_listing(domain):
     return hits
 
 
+# --------------------------------------------------------------------------- merged lists
+
+def write_merged():
+    """One deduplicated list per type from all per-feed lists:
+    merged/{ips,nets,domains}/all.txt for OpenSnitch, plus plain
+    merged/blocklist.txt and merged/domainlist.txt for use elsewhere.
+    Duplicates are removed, single IPs inside a listed network are dropped,
+    and overlapping/adjacent networks are merged."""
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    raw, total, feeds = {4: [], 6: []}, 0, set()
+    for sub, key, path in list_files():
+        try:
+            entries = read_list(path)[1]
+        except OSError:
+            continue
+        for e in entries:
+            n = to_net(e)
+            if n:
+                raw[n.version].append(n)
+                total += 1
+        if entries:
+            feeds.add(key)
+    collapsed = [n for v in (4, 6) for n in ipaddress.collapse_addresses(raw[v])]
+    single = [str(n.network_address) for n in collapsed if n.prefixlen == n.max_prefixlen]
+    nets = [str(n) for n in collapsed if n.prefixlen != n.max_prefixlen]
+
+    domains, dom_total, dom_feeds = set(), 0, set()
+    if os.path.isdir(domains_dir()):
+        for fn in sorted(os.listdir(domains_dir())):
+            if fn.endswith(".txt"):
+                try:
+                    entries = read_domain_list(os.path.join(domains_dir(), fn))[1]
+                except OSError:
+                    continue
+                dom_total += len(entries)
+                domains.update(entries)
+                if entries:
+                    dom_feeds.add(fn[:-4])
+    domains = sorted(domains)
+
+    m = merged_dir()
+    for sub in ("ips", "nets", "domains"):
+        os.makedirs(os.path.join(m, sub), exist_ok=True)
+    head = lambda what, n: (f"# opensnitch-threatfeeds merged {what}: {n} feeds, duplicates removed\n"
+                            f"# updated: {stamp}\n")
+    write_list_atomic(os.path.join(m, "ips", "all.txt"), single, head("IPs", len(feeds)))
+    write_list_atomic(os.path.join(m, "nets", "all.txt"), nets, head("networks", len(feeds)))
+    write_list_atomic(os.path.join(m, "domains", "all.txt"), ["0.0.0.0 " + d for d in domains],
+                      head("domains", len(dom_feeds)))
+    write_list_atomic(os.path.join(m, "blocklist.txt"), single + nets, head("IPs and networks", len(feeds)))
+    write_list_atomic(os.path.join(m, "domainlist.txt"), domains, head("domains", len(dom_feeds)))
+    log(f"[merge] IPs/networks: {total} entries from {len(feeds)} feeds -> {len(single)} IPs + "
+        f"{len(nets)} networks ({total - len(single) - len(nets)} duplicates/overlaps removed)")
+    log(f"[merge] domains: {dom_total} entries from {len(dom_feeds)} feeds -> {len(domains)} unique "
+        f"({dom_total - len(domains)} duplicates removed)")
+
+
+def cmd_merge(args):
+    cfg = load_config()
+    write_merged()
+    ensure_block_rules(cfg)
+    log(f"list_mode: {list_mode(cfg)} (OpenSnitch loads "
+        f"{'the merged lists' if list_mode(cfg) == 'merged' else 'the per-feed lists'})")
+    return 0
+
+
 # --------------------------------------------------------------------------- inspection
 
 def list_files():
@@ -937,6 +1031,8 @@ def cmd_status(args):
     log(f"opensnitch-threatfeeds {VERSION}")
     log(f"config:        {CONFIG}{'' if os.path.exists(CONFIG) else ' (missing - run update)'}")
     log(f"rules dir:     {rules_dir()}")
+    mode = list_mode(cfg)
+    log(f"list mode:     {mode} ({'one deduplicated list per type: ' + merged_dir() if mode == 'merged' else 'every feed list loaded separately'})")
     log(f"opensnitchd:   {systemctl('is-active', 'opensnitch') or 'unknown'}")
     nxt = systemctl("show", "opensnitch-threatfeeds-update.timer", "-p", "NextElapseUSecRealtime", "--value")
     log(f"update timer:  {systemctl('is-active', 'opensnitch-threatfeeds-update.timer')}"
@@ -974,7 +1070,8 @@ def cmd_status(args):
             try:
                 with open(p) as f:
                     r = json.load(f)
-                state = ("enabled" if r.get("enabled") else "DISABLED") + f", action {r.get('action')}"
+                state = (("enabled" if r.get("enabled") else "DISABLED") + f", action {r.get('action')}, "
+                         f"loads {r.get('operator', {}).get('data')}")
                 if r.get("action") != "deny":
                     state += "  <-- NOT BLOCKING (run 'update' to repair)"
             except (OSError, ValueError):
@@ -1205,6 +1302,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("update", help="download feeds and refresh lists/rules").set_defaults(fn=cmd_update)
     sub.add_parser("status", help="show feeds, rules and timer state").set_defaults(fn=cmd_status)
+    sub.add_parser("merge", help="rebuild the merged, deduplicated lists").set_defaults(fn=cmd_merge)
     p = sub.add_parser("check", help="show which feeds list an IP or domain")
     p.add_argument("ip"); p.set_defaults(fn=cmd_check)
     p = sub.add_parser("allow", help="add an exception for an IP or domain")

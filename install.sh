@@ -28,6 +28,7 @@ INSTALL_OPENSNITCH=1
 RUN_UPDATE=1
 ENABLE_FEEDS=()
 DISABLE_FEEDS=()
+LIST_MODE=""
 
 usage() {
     cat <<'EOF'
@@ -41,6 +42,8 @@ Usage: sudo ./install.sh [options]
   --greynoise-url-file F  GreyNoise Block personal list URL (or env GREYNOISE_BLOCK_URL)
   --enable FEED           enable a feed (repeatable), e.g. --enable dshield
   --disable FEED          disable a feed (repeatable)
+  --list-mode MODE        merged (default): OpenSnitch loads one deduplicated list per type
+                          per-feed: OpenSnitch loads every feed's list separately
   --desktop USER          also install the Block/Allow popup service for desktop USER
   --no-opensnitch-install fail instead of installing OpenSnitch when it is missing
   --no-update             do not download the feeds now (the timer will do it)
@@ -60,6 +63,8 @@ while [[ $# -gt 0 ]]; do
         --greynoise-url-file) GREYNOISE_URL="$(tr -d '[:space:]' < "${2:?}")"; shift 2 ;;
         --enable) ENABLE_FEEDS+=("${2:?}"); shift 2 ;;
         --disable) DISABLE_FEEDS+=("${2:?}"); shift 2 ;;
+        --list-mode) LIST_MODE="${2:?}"; shift 2
+                     [[ "$LIST_MODE" == merged || "$LIST_MODE" == per-feed ]] || { echo "--list-mode: merged or per-feed" >&2; exit 2; } ;;
         --desktop) DESKTOP_USER="${2:?--desktop needs a user name}"; shift 2 ;;
         --no-opensnitch-install) INSTALL_OPENSNITCH=0; shift ;;
         --no-update) RUN_UPDATE=0; shift ;;
@@ -189,7 +194,7 @@ if [[ -z "$KEY" && -n "$DESKTOP_USER" && ! -f "$DESTDIR$CONF" ]]; then
         [[ -n "$KEY" ]] && say "Imported abuse.ch key from $OLD_CONF"
     fi
 fi
-OSTF_DEFAULTS="$(python3 -I "$SRC_DIR/opensnitch-threatfeeds" defaults)" OSTF_KEY="$KEY" OSTF_ABUSEIPDB="$ABUSEIPDB_KEY" OSTF_OTX="$OTX_KEY" OSTF_GREYNOISE="$GREYNOISE_URL" python3 -I - "$DESTDIR$CONF" "$(IFS=,; echo "${ENABLE_FEEDS[*]-}")" "$(IFS=,; echo "${DISABLE_FEEDS[*]-}")" <<'PY'
+OSTF_DEFAULTS="$(python3 -I "$SRC_DIR/opensnitch-threatfeeds" defaults)" OSTF_KEY="$KEY" OSTF_ABUSEIPDB="$ABUSEIPDB_KEY" OSTF_OTX="$OTX_KEY" OSTF_GREYNOISE="$GREYNOISE_URL" OSTF_LIST_MODE="$LIST_MODE" python3 -I - "$DESTDIR$CONF" "$(IFS=,; echo "${ENABLE_FEEDS[*]-}")" "$(IFS=,; echo "${DISABLE_FEEDS[*]-}")" <<'PY'
 import json, os, sys
 path, enable, disable = sys.argv[1], sys.argv[2], sys.argv[3]
 defaults = json.loads(os.environ["OSTF_DEFAULTS"])
@@ -206,6 +211,8 @@ for envname, cfgkey in (("OSTF_KEY", "abusech_auth_key"), ("OSTF_ABUSEIPDB", "ab
                          ("OSTF_OTX", "otx_api_key"), ("OSTF_GREYNOISE", "greynoise_block_url")):
     if os.environ.get(envname, "").strip():
         cfg[cfgkey] = os.environ[envname].strip()
+if os.environ.get("OSTF_LIST_MODE"):
+    cfg["list_mode"] = os.environ["OSTF_LIST_MODE"]
 for names, on in ((enable, True), (disable, False)):
     for f in filter(None, names.split(",")):
         section = "domain_feeds" if f in defaults["domain_feeds"] else "feeds"
