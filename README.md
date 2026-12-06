@@ -69,6 +69,14 @@ A feed whose key is not set is skipped automatically. Notes:
   subdomains. On user-content platforms (`pages.dev`, `github.io`,
   `workers.dev`, Google Cloud Storage buckets, …) a single malicious site is
   blocked, never the platform. Add your own with `exclude_domains`.
+* **Popular-domain safety net.** The exact top 1,000 domains of the
+  [Tranco ranking](https://tranco-list.eu/) are never blocked, in case a feed
+  lists one by mistake (`popular_protect`, 0 = off; refreshed weekly). Only
+  the exact name and `www.` are protected: `evil.weebly.com` stays blocked.
+  Every run logs which listed domains it kept reachable (`[popular] …`).
+  Keep the number small: popular is not the same as safe. The top 10,000
+  includes botnet C2 domains, crypto miners and stalkerware, which rank high
+  because infected devices query them constantly.
 * **GreyNoise** has no free bulk download through its API. Create a block list
   in GreyNoise (free tier available) and set its personal URL as
   `greynoise_block_url`.
@@ -152,8 +160,8 @@ sudo ./install.sh
 >
 > ```bash
 > # a fixed release (see CHANGELOG.md):
-> curl -fsSL https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds/archive/refs/tags/v1.1.0.tar.gz | tar xz
-> cd opensnitch-threatfeeds-1.1.0 && sudo ./install.sh
+> curl -fsSL https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds/archive/refs/tags/v1.2.0.tar.gz | tar xz
+> cd opensnitch-threatfeeds-1.2.0 && sudo ./install.sh
 > # or the latest code:
 > curl -fsSL https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds/archive/refs/heads/main.tar.gz | tar xz
 > cd opensnitch-threatfeeds-main && sudo ./install.sh
@@ -288,7 +296,8 @@ journalctl -u opensnitch-threatfeeds-update  # update log
   "exclude": ["203.0.113.0/24"],
   "exclude_domains": ["intranet.example.com"],
   "list_mode": "merged",
-  "stale_hours": 48
+  "stale_hours": 48,
+  "popular_protect": 1000
 }
 ```
 

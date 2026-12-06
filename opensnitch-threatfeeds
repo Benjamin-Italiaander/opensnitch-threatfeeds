@@ -33,7 +33,7 @@ import urllib.request
 import zipfile
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 OPENSNITCH_CONFIG = os.environ.get("OSTF_OPENSNITCH_CONFIG", "/etc/opensnitchd/default-config.json")
 CONFIG = os.environ.get("OSTF_CONFIG", "/etc/opensnitch-threatfeeds/config.json")
 LISTS_DIR = os.environ.get("OSTF_LISTS_DIR", "/etc/opensnitchd/threatfeeds")
@@ -221,7 +221,7 @@ PROTECT_TREE = (
     "fortinet.com", "fortinet.net", "fortiguard.com", "ubuntu.com", "canonical.com",
     "launchpad.net", "snapcraft.io", "debian.org", "python.org", "pypi.org", "flathub.org",
     "dropbox.com", "discord.com", "wikipedia.org", "mozilla.org", "anthropic.com",
-    "abuse.ch", "spamhaus.org",
+    "abuse.ch", "spamhaus.org", "vk.com", "vkontakte.ru",
 )
 # User-content platforms: the platform itself stays reachable, but a single
 # malicious tenant (evil.pages.dev, phish.github.io, ...) may be blocked.
@@ -254,6 +254,8 @@ DEFAULT_CONFIG = {
     "list_mode": "merged",
     # warn when a feed has had no successful download for this many hours
     "stale_hours": 48,
+    # never block the exact top-N domains of the Tranco ranking (0 = off)
+    "popular_protect": 1000,
 }
 
 
@@ -869,7 +871,74 @@ DOMAIN_PARSERS = {"hosts": parse_hosts_domains, "domains": parse_hosts_domains,
                   "urls": parse_url_domains, "csv": parse_csv_domains}
 
 
+# --------------------------------------------------------------------------- popular domains
+# Safety net against feed mistakes: the exact top-N domains of the Tranco
+# ranking (https://tranco-list.eu/) are never blocked. Only the exact name
+# (and www.) - subdomains are not protected, so phishing on popular hosting
+# platforms (evil.weebly.com) stays blocked. Kept small on purpose: popular is
+# not the same as safe (botnet C2 domains rank high on query volume).
+POPULAR = frozenset()
+POPULAR_MAX_AGE_H = 168
+
+
+def load_popular(cfg, download=True):
+    """Fill POPULAR from the cache, refreshing it weekly. Never fails hard."""
+    global POPULAR
+    n = int(cfg.get("popular_protect") or 0)
+    if n <= 0:
+        POPULAR = frozenset()
+        return POPULAR
+    path = os.path.join(cache_dir(), "popular-domains.txt")
+    stamp, have, cached = None, 0, []
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+        head = lines[0].split() if lines and lines[0].startswith("# ") else []
+        stamp, have = (head[1], int(head[2].split("=")[1])) if len(head) >= 3 else (None, 0)
+        cached = [l for l in lines[1:] if l]
+    except (OSError, ValueError, IndexError):
+        pass
+    if download and (have != n or age_hours(stamp) >= POPULAR_MAX_AGE_H):
+        try:
+            list_id = fetch("https://tranco-list.eu/top-1m-id").decode().strip()
+            if not re.fullmatch(r"[A-Z0-9]{3,10}", list_id):
+                raise ValueError(f"unexpected list id {list_id[:20]!r}")
+            data = fetch(f"https://tranco-list.eu/download/{list_id}/{n}").decode("utf-8", "replace")
+            doms = [norm_domain(l.split(",", 1)[1]) for l in data.splitlines() if "," in l]
+            doms = [d for d in doms if d]
+            if len(doms) < n * 0.9:
+                raise ValueError(f"only {len(doms)} of {n} domains")
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "w") as f:
+                f.write(f"# {now} n={n} tranco={list_id}\n" + "\n".join(doms) + "\n")
+            os.replace(path + ".tmp", path)
+            cached = doms
+        except Exception as e:
+            log(f"[warn] popular domains (Tranco top {n}): download failed ({e})"
+                + ("; using the cached copy" if cached else "; safety net off this run"))
+    POPULAR = frozenset(cached[:n])
+    return POPULAR
+
+
+def is_popular(d):
+    return d in POPULAR or (d.startswith("www.") and d[4:] in POPULAR)
+
+
+def report_popular(listed):
+    """Log which listed domains were kept reachable only because they are popular."""
+    hits = sorted(d for d in listed if is_popular(d))
+    if hits:
+        log(f"[popular] {len(hits)} listed domain(s) not blocked (exact Tranco top "
+            f"{len(POPULAR)}): {', '.join(hits[:15])}{' ...' if len(hits) > 15 else ''}")
+
+
 def domain_protected(d, user_excludes=()):
+    return is_popular(d) or static_protected(d, user_excludes)
+
+
+def static_protected(d, user_excludes=()):
+    """Fixed protection lists and the user's exclude_domains."""
     if d in PROTECT_EXACT:
         return True
     if any(d.endswith("." + t) for t in TENANT_SUFFIXES) and not any(
@@ -888,7 +957,8 @@ def update_domains(cfg, stamp):
     """Write domains/<feed>.txt for every enabled domain feed. Returns the failure count."""
     os.makedirs(domains_dir(), exist_ok=True)
     user_ex = [d for d in (norm_domain(x) for x in cfg.get("exclude_domains", [])) if d]
-    failures = 0
+    load_popular(cfg)
+    failures, seen = 0, set()
     for key, feed in DOMAIN_FEEDS.items():
         path = os.path.join(domains_dir(), key + ".txt")
         if not cfg["domain_feeds"].get(key):
@@ -921,6 +991,7 @@ def update_domains(cfg, stamp):
             failures += 1
             log(f"[fail] {key}: {type(e).__name__}: {mask(cfg, str(e))} (keeping previous list)")
             continue
+        seen.update(d for d in domains if is_popular(d) and not static_protected(d, user_ex))
         good = sorted(d for d in domains if not domain_protected(d, user_ex))
         header = (f"# {feed['name']}\n# source: {feed['url'].split('{')[0]}\n"
                   f"# updated: {stamp}\n")
@@ -930,6 +1001,7 @@ def update_domains(cfg, stamp):
         if fn.endswith(".txt") and fn[:-4] not in DOMAIN_FEEDS:
             os.remove(os.path.join(domains_dir(), fn))
             log(f"[off]  removed stale list {os.path.join(domains_dir(), fn)}")
+    report_popular(seen)
     return failures
 
 
@@ -1262,8 +1334,12 @@ def cmd_check(args):
         hits = feeds_listing(value)
     else:
         hits = domain_feeds_listing(value)
-        user_ex = [d for d in (norm_domain(x) for x in load_config().get("exclude_domains", [])) if d]
-        if domain_protected(value, user_ex):
+        cfg = load_config()
+        user_ex = [d for d in (norm_domain(x) for x in cfg.get("exclude_domains", [])) if d]
+        load_popular(cfg, download=False)
+        if is_popular(value):
+            log(f"{value}: protected (Tranco top {len(POPULAR)} popular domain) - never in the domain lists")
+        elif domain_protected(value, user_ex):
             log(f"{value}: protected (core service or exclude_domains) - never in the domain lists")
         parents = [value.split(".", i)[-1] for i in range(1, value.count("."))]
         listed_parents = [p for p in parents if domain_feeds_listing(p)]
