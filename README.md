@@ -51,6 +51,17 @@ cd opensnitch-threatfeeds
 sudo ./install.sh
 ```
 
+> This repository uses git's **SHA-256** object format, so cloning needs a
+> recent git (2.42+ recommended). On servers with an older git (e.g. Ubuntu
+> 20.04, Debian 10/11, RHEL 8), download the tarball instead:
+>
+> ```bash
+> curl -fsSL https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds/archive/refs/heads/main.tar.gz | tar xz
+> cd opensnitch-threatfeeds-main && sudo ./install.sh
+> ```
+>
+> To upgrade, download the tarball again and re-run `install.sh`.
+
 ### With ThreatFox (recommended)
 
 abuse.ch requires a free Auth-Key for ThreatFox downloads. Get one at
