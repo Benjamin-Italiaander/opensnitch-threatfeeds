@@ -31,8 +31,10 @@ if [[ -f /etc/systemd/user/opensnitch-threatfeeds-alerts.service ]]; then
     rm -f /home/*/.config/systemd/user/graphical-session.target.wants/opensnitch-threatfeeds-alerts.service
 fi
 
-rm -f "$RULES_DIR"/001-threatfeed-block-ips.json "$RULES_DIR"/001-threatfeed-block-nets.json
-rm -rf /etc/opensnitchd/threatfeeds/ips /etc/opensnitchd/threatfeeds/nets /etc/opensnitchd/threatfeeds/.tmp
+rm -f "$RULES_DIR"/001-threatfeed-block-ips.json "$RULES_DIR"/001-threatfeed-block-nets.json \
+      "$RULES_DIR"/001-threatfeed-block-domains.json
+rm -rf /etc/opensnitchd/threatfeeds/ips /etc/opensnitchd/threatfeeds/nets \
+       /etc/opensnitchd/threatfeeds/domains /etc/opensnitchd/threatfeeds/.tmp /etc/opensnitchd/threatfeeds/.cache
 rmdir /etc/opensnitchd/threatfeeds 2>/dev/null || true
 rm -f /usr/local/bin/opensnitch-threatfeeds
 rm -rf /usr/local/lib/opensnitch-threatfeeds

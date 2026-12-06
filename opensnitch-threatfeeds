@@ -1,16 +1,16 @@
 #!/usr/bin/python3 -I
-"""opensnitch-threatfeeds - block connections to IPs on public threat lists
-(Spamhaus DROP, abuse.ch ThreatFox / Feodo Tracker, Emerging Threats, ...)
-using OpenSnitch "lists" rules.
+"""opensnitch-threatfeeds - block connections to IPs and domains on public
+threat lists (Spamhaus DROP, abuse.ch ThreatFox / Feodo Tracker, Hagezi,
+OpenPhish, ...) using OpenSnitch "lists" rules.
 
 Commands:
   update                 download the feeds, write the lists, ensure the block rules exist
   status                 show feeds, rules, timer and daemon state
-  check IP               show which feeds list IP and which exception rules apply
-  allow IP [--process P] add an exception (optionally only for one program)
-  block IP               add a permanent block rule for IP (even if no feed lists it)
-  remove IP              remove exceptions/blocks created for IP
-  watch                  desktop only: Block/Allow popup when a listed IP is blocked
+  check X                show which feeds list an IP or domain and which exception rules apply
+  allow X [--process P]  add an exception for an IP or domain (optionally only for one program)
+  block X                add a permanent block rule for an IP or domain (even if no feed lists it)
+  remove X               remove exceptions/blocks created for an IP or domain
+  watch                  desktop only: Block/Allow popup when a listed IP or domain is blocked
 """
 import argparse
 import configparser
@@ -112,6 +112,10 @@ FEEDS = {
         "needs": "greynoise_block_url",
         "signup": "create a block list at https://viz.greynoise.io and set greynoise_block_url",
         "url": "{greynoise_block_url}"},
+    "hagezi-tif-ips": {
+        "name": "Hagezi Threat Intelligence Feeds - IPs", "format": "plain", "default": False,
+        "min_hours": 5.5,
+        "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/ips/tif.txt"},
     "sslbl": {
         "name": "abuse.ch SSL Blacklist (retired, currently empty)", "format": "plain", "default": False,
         "url": "https://sslbl.abuse.ch/blacklist/sslipblacklist.txt"},
@@ -119,6 +123,59 @@ FEEDS = {
 
 # Config values that are secrets: masked in logs and error messages.
 SECRETS = ("abusech_auth_key", "abuseipdb_api_key", "otx_api_key", "greynoise_block_url")
+
+# Domain feeds -> rule 001-threatfeed-block-domains (operand lists.domains).
+# OpenSnitch matches the exact host name of a connection.
+DOMAIN_FEEDS = {
+    "threatfox-domains": {
+        "name": "abuse.ch ThreatFox malware/C2 domains", "format": "hosts", "default": True,
+        "needs": "abusech_auth_key", "min_hours": 5.5,
+        "url": "https://threatfox-api.abuse.ch/v2/files/exports/{abusech_auth_key}/hostfile.txt"},
+    "urlhaus-domains": {
+        "name": "abuse.ch URLhaus malware download domains", "format": "hosts", "default": True,
+        "needs": "abusech_auth_key", "min_hours": 5.5,
+        "url": "https://urlhaus-api.abuse.ch/v2/files/exports/{abusech_auth_key}/hostfile.txt"},
+    "hagezi-tif-mini": {
+        "name": "Hagezi Threat Intelligence Feeds (mini)", "format": "domains", "default": True,
+        "min_hours": 5.5,
+        "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt"},
+    "hagezi-tif-medium": {
+        "name": "Hagezi Threat Intelligence Feeds (medium, ~400k)", "format": "domains", "default": False,
+        "min_hours": 5.5,
+        "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt"},
+    "openphish": {
+        "name": "OpenPhish community phishing feed", "format": "urls", "default": True,
+        "url": "https://openphish.com/feed.txt"},
+    "phishing-army": {
+        "name": "Phishing Army blocklist (~150k)", "format": "domains", "default": False,
+        "min_hours": 5.5,
+        "url": "https://phishing.army/download/phishing_army_blocklist.txt"},
+}
+
+# Never block these domains or anything below them (core services).
+PROTECT_TREE = (
+    "github.com", "githubusercontent.com", "githubassets.com", "gitlab.com",
+    "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "youtube.com",
+    "microsoft.com", "microsoftonline.com", "windowsupdate.com", "office.com", "office365.com",
+    "live.com", "outlook.com", "apple.com", "icloud.com", "amazon.com", "cloudflare.com",
+    "fortinet.com", "fortinet.net", "fortiguard.com", "ubuntu.com", "canonical.com",
+    "launchpad.net", "snapcraft.io", "debian.org", "python.org", "pypi.org", "flathub.org",
+    "dropbox.com", "discord.com", "wikipedia.org", "mozilla.org", "anthropic.com",
+    "abuse.ch", "spamhaus.org",
+)
+# User-content platforms: the platform itself stays reachable, but a single
+# malicious tenant (evil.pages.dev, phish.github.io, ...) may be blocked.
+PROTECT_EXACT = (
+    "github.io", "pages.dev", "workers.dev", "netlify.app", "vercel.app", "web.app",
+    "firebaseapp.com", "appspot.com", "herokuapp.com", "azurewebsites.net", "sharepoint.com",
+    "blob.core.windows.net", "s3.amazonaws.com", "amazonaws.com", "cloudfront.net",
+    "ngrok.io", "ngrok-free.app", "glitch.me", "repl.co", "weebly.com", "wixsite.com",
+    "blogspot.com", "wordpress.com", "duckdns.org", "no-ip.com", "storage.googleapis.com",
+)
+# Tenant hosting below an otherwise protected domain (Google Cloud Storage buckets).
+TENANT_SUFFIXES = ("storage.googleapis.com",)
+DOMAIN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+"
+                       r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])$")
 
 DEFAULT_CONFIG = {
     "abusech_auth_key": "",
@@ -128,8 +185,10 @@ DEFAULT_CONFIG = {
     "otx_days": 30,
     "greynoise_block_url": "",
     "feeds": {k: v["default"] for k, v in FEEDS.items()},
+    "domain_feeds": {k: v["default"] for k, v in DOMAIN_FEEDS.items()},
     "custom_feeds": [],
     "exclude": [],
+    "exclude_domains": [],
 }
 
 
@@ -165,6 +224,10 @@ def nets_dir():
     return os.path.join(LISTS_DIR, "nets")
 
 
+def domains_dir():
+    return os.path.join(LISTS_DIR, "domains")
+
+
 def load_config(create=False):
     if not os.path.exists(CONFIG):
         if not create:
@@ -181,12 +244,12 @@ def load_config(create=False):
         die(f"cannot read {CONFIG} (run with sudo)")
     except ValueError as e:
         die(f"{CONFIG} is not valid JSON: {e}")
-    feeds = dict(DEFAULT_CONFIG["feeds"])
-    feeds.update(cfg.get("feeds", {}))
-    cfg["feeds"] = feeds
+    for section in ("feeds", "domain_feeds"):
+        merged = dict(DEFAULT_CONFIG[section])
+        merged.update(cfg.get(section, {}))
+        cfg[section] = merged
     for k, v in DEFAULT_CONFIG.items():
-        if k != "feeds":
-            cfg.setdefault(k, v)
+        cfg.setdefault(k, v)
     return cfg
 
 
@@ -216,22 +279,48 @@ def write_rule(name, action, operator, description):
     return path
 
 
-def ip_operator(ip):
-    return {"type": "simple", "operand": "dest.ip", "sensitive": False, "data": ip, "list": []}
-
-
-def ip_process_operator(ip, process):
-    items = [{"type": "simple", "operand": "dest.ip", "sensitive": False, "data": ip},
-             {"type": "simple", "operand": "process.path", "sensitive": False, "data": process}]
-    return {"type": "list", "operand": "list", "sensitive": False,
-            "data": json.dumps(items), "list": [dict(i, list=[]) for i in items]}
-
-
 def norm_ip(text):
     try:
         return str(ipaddress.ip_address(text.strip()))
     except ValueError:
         die(f"not an IP address: {text}")
+
+
+def norm_domain(text):
+    d = (text or "").strip().lower().rstrip(".")
+    if d.startswith("*."):
+        d = d[2:]
+    if not DOMAIN_RE.match(d):
+        return None
+    try:
+        ipaddress.ip_address(d)
+        return None
+    except ValueError:
+        return d
+
+
+def norm_target(text):
+    """('ip', '1.2.3.4') or ('domain', 'evil.example')."""
+    try:
+        return "ip", str(ipaddress.ip_address(text.strip()))
+    except ValueError:
+        d = norm_domain(text)
+        if not d:
+            die(f"not an IP address or domain name: {text}")
+        return "domain", d
+
+
+def target_operator(kind, value):
+    operand = "dest.ip" if kind == "ip" else "dest.host"
+    return {"type": "simple", "operand": operand, "sensitive": False, "data": value, "list": []}
+
+
+def target_process_operator(kind, value, process):
+    operand = "dest.ip" if kind == "ip" else "dest.host"
+    items = [{"type": "simple", "operand": operand, "sensitive": False, "data": value},
+             {"type": "simple", "operand": "process.path", "sensitive": False, "data": process}]
+    return {"type": "list", "operand": "list", "sensitive": False,
+            "data": json.dumps(items), "list": [dict(i, list=[]) for i in items]}
 
 
 # --------------------------------------------------------------------------- feeds
@@ -417,12 +506,17 @@ def repair_block_rule(fpath, operand, path):
         log(f"[WARN] {os.path.basename(fpath)} is DISABLED - these threat feeds are NOT blocking")
 
 
+def block_rules():
+    return (("ips", "lists.ips", ips_dir()), ("nets", "lists.nets", nets_dir()),
+            ("domains", "lists.domains", domains_dir()))
+
+
 def ensure_block_rules():
     rdir = rules_dir()
     if not os.path.isdir(rdir):
         die(f"OpenSnitch rules directory {rdir} does not exist - is OpenSnitch installed?")
     now = datetime.now(timezone.utc).isoformat()
-    for suffix, operand, path in (("ips", "lists.ips", ips_dir()), ("nets", "lists.nets", nets_dir())):
+    for suffix, operand, path in block_rules():
         name = f"{BLOCK_PREFIX}-{suffix}"
         fpath = os.path.join(rdir, name + ".json")
         if os.path.exists(fpath):
@@ -575,8 +669,129 @@ def cmd_update(args):
             if fn.endswith(".txt") and fn[:-4] not in feeds:
                 os.remove(os.path.join(d, fn))
                 log(f"[off]  removed stale list {os.path.join(d, fn)}")
+    failures += update_domains(cfg, stamp)
     ensure_block_rules()
     return 1 if failures else 0
+
+
+# --------------------------------------------------------------------------- domains
+
+def parse_hosts_domains(data):
+    """hosts format (0.0.0.0 example.com) or one domain per line."""
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line or line[0] == "!":
+            continue
+        parts = line.split()
+        yield norm_domain(parts[1] if len(parts) > 1 else parts[0])
+
+
+def parse_url_domains(data):
+    """URL list: the host name of every URL (URLs on IP addresses are skipped)."""
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            try:
+                yield norm_domain(urllib.parse.urlsplit(line).hostname)
+            except ValueError:
+                continue
+
+
+DOMAIN_PARSERS = {"hosts": parse_hosts_domains, "domains": parse_hosts_domains,
+                  "urls": parse_url_domains}
+
+
+def domain_protected(d, user_excludes=()):
+    if d in PROTECT_EXACT:
+        return True
+    if any(d.endswith("." + t) for t in TENANT_SUFFIXES) and not any(
+            d == u or d.endswith("." + u) for u in user_excludes):
+        return False
+    return any(d == p or d.endswith("." + p) for p in PROTECT_TREE + tuple(user_excludes))
+
+
+def read_domain_list(path):
+    """Domain list files use the hosts format that OpenSnitch requires."""
+    updated, entries = read_list(path)
+    return updated, [e.split(None, 1)[1] for e in entries if " " in e]
+
+
+def update_domains(cfg, stamp):
+    """Write domains/<feed>.txt for every enabled domain feed. Returns the failure count."""
+    os.makedirs(domains_dir(), exist_ok=True)
+    user_ex = [d for d in (norm_domain(x) for x in cfg.get("exclude_domains", [])) if d]
+    failures = 0
+    for key, feed in DOMAIN_FEEDS.items():
+        path = os.path.join(domains_dir(), key + ".txt")
+        if not cfg["domain_feeds"].get(key):
+            if os.path.exists(path):
+                os.remove(path)
+                log(f"[off]  {key}: removed {path}")
+            continue
+        need = feed.get("needs")
+        if need and not cfg.get(need):
+            log(f"[skip] {key}: {need} not set in {CONFIG}")
+            continue
+        cname = "domains-" + key
+        try:
+            cstamp, cached = read_domain_cache(cname)
+            min_h = feed.get("min_hours", 0)
+            if cached is not None and age_hours(cstamp) < min_h and os.path.exists(path):
+                domains, how = cached, f" [cached from {cstamp}, next download after {min_h:g} h]"
+            else:
+                data = fetch(feed["url"].format_map(feed_values(cfg)))
+                domains = {d for d in DOMAIN_PARSERS[feed["format"]](data) if d}
+                if not domains:
+                    raise ValueError("feed returned no domains")
+                write_domain_cache(cname, domains)
+                how = ""
+        except Exception as e:
+            failures += 1
+            log(f"[fail] {key}: {type(e).__name__}: {mask(cfg, str(e))} (keeping previous list)")
+            continue
+        good = sorted(d for d in domains if not domain_protected(d, user_ex))
+        header = (f"# {feed['name']}\n# source: {feed['url'].split('{')[0]}\n"
+                  f"# updated: {stamp}\n")
+        write_list_atomic(path, ["0.0.0.0 " + d for d in good], header)
+        log(f"[ok]   {key}: {len(good)} domains ({len(domains) - len(good)} protected/excluded dropped){how}")
+    for fn in os.listdir(domains_dir()):
+        if fn.endswith(".txt") and fn[:-4] not in DOMAIN_FEEDS:
+            os.remove(os.path.join(domains_dir(), fn))
+            log(f"[off]  removed stale list {os.path.join(domains_dir(), fn)}")
+    return failures
+
+
+def read_domain_cache(name):
+    try:
+        with open(os.path.join(cache_dir(), name + ".txt")) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, None
+    stamp = lines[0][2:] if lines and lines[0].startswith("# ") else ""
+    return stamp, {l for l in lines[1:] if l}
+
+
+def write_domain_cache(name, domains):
+    os.makedirs(cache_dir(), exist_ok=True)
+    write_list_atomic(os.path.join(cache_dir(), name + ".txt"), sorted(domains),
+                      f"# {datetime.now(timezone.utc).strftime(CACHE_STAMP)}\n")
+
+
+def domain_feeds_listing(domain):
+    """Feeds whose list contains domain (exact, as OpenSnitch matches)."""
+    hits = []
+    if not os.path.isdir(domains_dir()):
+        return hits
+    for fn in sorted(os.listdir(domains_dir())):
+        if not fn.endswith(".txt"):
+            continue
+        try:
+            _, entries = read_domain_list(os.path.join(domains_dir(), fn))
+        except OSError:
+            continue
+        if domain in entries:
+            hits.append(DOMAIN_FEEDS.get(fn[:-4], {}).get("name", fn[:-4]))
+    return hits
 
 
 # --------------------------------------------------------------------------- inspection
@@ -667,7 +882,17 @@ def cmd_status(args):
         log(f"{key:18} {'yes' if feed['enabled'] else 'no':8} {c['ips']:>7} {c['nets']:>6}  "
             f"{c['updated'] or '-'}{note}")
     log("")
-    for suffix in ("ips", "nets"):
+    log(f"{'domain feed':18} {'enabled':8} {'domains':>8}  updated")
+    for key, feed in DOMAIN_FEEDS.items():
+        path = os.path.join(domains_dir(), key + ".txt")
+        upd, n = None, 0
+        if os.path.exists(path):
+            upd, entries = read_domain_list(path)
+            n = len(entries)
+        note = f"  (needs {feed['needs']})" if feed.get("needs") and not cfg.get(feed["needs"]) else ""
+        log(f"{key:18} {'yes' if cfg['domain_feeds'].get(key) else 'no':8} {n:>8}  {upd or '-'}{note}")
+    log("")
+    for suffix in ("ips", "nets", "domains"):
         p = os.path.join(rules_dir(), f"{BLOCK_PREFIX}-{suffix}.json")
         state = "missing"
         if os.path.exists(p):
@@ -688,39 +913,52 @@ def cmd_status(args):
 
 
 def cmd_check(args):
-    ip = norm_ip(args.ip)
-    hits = feeds_listing(ip)
-    log(f"{ip}: " + (("listed by " + ", ".join(hits)) if hits else "not on any enabled list"))
-    for p in user_rules(ip):
+    kind, value = norm_target(args.ip)
+    if kind == "ip":
+        hits = feeds_listing(value)
+    else:
+        hits = domain_feeds_listing(value)
+        user_ex = [d for d in (norm_domain(x) for x in load_config().get("exclude_domains", [])) if d]
+        if domain_protected(value, user_ex):
+            log(f"{value}: protected (core service or exclude_domains) - never in the domain lists")
+        parents = [value.split(".", i)[-1] for i in range(1, value.count("."))]
+        listed_parents = [p for p in parents if domain_feeds_listing(p)]
+        if listed_parents and not hits:
+            log(f"{value}: note - parent domain {listed_parents[0]} is listed, but OpenSnitch "
+                "matches exact host names, so this name is not blocked")
+    log(f"{value}: " + (("listed by " + ", ".join(hits)) if hits else "not on any enabled list"))
+    for p in user_rules(value):
         log(f"  rule: {os.path.basename(p)}")
     return 0 if not hits else 3
 
 
+def allow_rule(kind, value, process, description):
+    if process:
+        tag = hashlib.sha1(process.encode()).hexdigest()[:6]
+        name = f"{USER_PREFIX}-allow-{safe_name(value)}-{safe_name(os.path.basename(process))[:40]}-{tag}"
+        return write_rule(name, "allow", target_process_operator(kind, value, process), description)
+    return write_rule(f"{USER_PREFIX}-allow-{safe_name(value)}", "allow",
+                      target_operator(kind, value), description)
+
+
 def cmd_allow(args):
-    ip = norm_ip(args.ip)
-    if args.process:
-        proc = os.path.abspath(args.process)
-        tag = hashlib.sha1(proc.encode()).hexdigest()[:6]
-        name = f"{USER_PREFIX}-allow-{safe_name(ip)}-{safe_name(os.path.basename(proc))[:40]}-{tag}"
-        path = write_rule(name, "allow", ip_process_operator(ip, proc),
-                          f"Exception: allow {proc} to connect to {ip}.")
-    else:
-        path = write_rule(f"{USER_PREFIX}-allow-{safe_name(ip)}", "allow", ip_operator(ip),
-                          f"Exception: allow all programs to connect to {ip}.")
+    kind, value = norm_target(args.ip)
+    proc = os.path.abspath(args.process) if args.process else None
+    path = allow_rule(kind, value, proc, f"Exception: allow {proc or 'all programs'} to connect to {value}.")
     log(f"wrote {path}")
     return 0
 
 
 def cmd_block(args):
-    ip = norm_ip(args.ip)
-    path = write_rule(f"{USER_PREFIX}-deny-{safe_name(ip)}", "deny", ip_operator(ip),
-                      f"Permanent block of {ip}.")
+    kind, value = norm_target(args.ip)
+    path = write_rule(f"{USER_PREFIX}-deny-{safe_name(value)}", "deny", target_operator(kind, value),
+                      f"Permanent block of {value}.")
     log(f"wrote {path}")
     return 0
 
 
 def cmd_remove(args):
-    ip = norm_ip(args.ip)
+    _, ip = norm_target(args.ip)
     paths = user_rules(ip)
     for p in paths:
         os.remove(p)
@@ -756,31 +994,39 @@ class Watcher:
         self.open = set()
         self.asked = {}
 
-    def apply(self, choice, ip, process):
+    def apply(self, choice, kind, value, process):
         if choice == "block":
-            write_rule(f"{USER_PREFIX}-deny-{safe_name(ip)}", "deny", ip_operator(ip),
+            write_rule(f"{USER_PREFIX}-deny-{safe_name(value)}", "deny", target_operator(kind, value),
                        "You chose Block in the threat-feed popup.")
         elif choice == "allow_all":
-            write_rule(f"{USER_PREFIX}-allow-{safe_name(ip)}", "allow", ip_operator(ip),
-                       "You chose Allow (all apps) in the threat-feed popup.")
+            allow_rule(kind, value, None, "You chose Allow (all apps) in the threat-feed popup.")
         elif choice == "allow_app":
-            tag = hashlib.sha1(process.encode()).hexdigest()[:6]
-            name = f"{USER_PREFIX}-allow-{safe_name(ip)}-{safe_name(os.path.basename(process))[:40]}-{tag}"
-            write_rule(name, "allow", ip_process_operator(ip, process),
+            allow_rule(kind, value, process,
                        f"You chose Allow (this app) in the threat-feed popup for {process}.")
 
+    @staticmethod
+    def target(ev):
+        """Blocked by the domains rule -> the host name, otherwise the IP."""
+        d = norm_domain(ev.get("dst_host") or "")
+        if ev.get("rule") == f"{BLOCK_PREFIX}-domains" and d:
+            return "domain", d
+        return "ip", ev["dst_ip"]
+
     def popup(self, ev):
-        key = (ev["dst_ip"], ev["process"])
+        kind, value = self.target(ev)
+        key = (value, ev["process"])
         try:
             esc = lambda s: str(s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            listed = domain_feeds_listing(value) if kind == "domain" else feeds_listing(value)
+            what = "a domain" if kind == "domain" else "an IP address"
             text = (
-                "<b>A program tried to connect to an IP address on a threat list.</b>\n"
+                f"<b>A program tried to connect to {what} on a threat list.</b>\n"
                 "The connection was <b>blocked</b>. Choose what to do from now on.\n\n"
                 f"<b>Program:</b>  {esc(ev['process'])}\n"
                 f"<b>Command:</b>  {esc((ev['process_args'] or '')[:200])}\n"
                 f"<b>Destination:</b>  {esc(ev['dst_ip'])} port {esc(ev['dst_port'])} ({esc(ev['protocol'])})\n"
                 f"<b>Hostname:</b>  {esc(ev['dst_host'] or '(no hostname)')}\n"
-                f"<b>Listed by:</b>  {esc(', '.join(feeds_listing(ev['dst_ip'])) or 'threat feed')}\n"
+                f"<b>Listed by:</b>  {esc(', '.join(listed) or 'threat feed')} ({esc(value)})\n"
                 f"<b>User / PID:</b>  {esc(ev['uid'])} / {esc(ev['pid'])}")
             r = subprocess.run(
                 ["zenity", "--question", "--title=OpenSnitch: threat-list connection",
@@ -798,9 +1044,10 @@ class Watcher:
                 choice = "block"
             else:
                 choice = None
-            log(f"{ev['process']} -> {ev['dst_ip']}:{ev['dst_port']} : {choice or 'no answer (stays blocked)'}")
+            log(f"{ev['process']} -> {value} ({ev['dst_ip']}:{ev['dst_port']}) : "
+                f"{choice or 'no answer (stays blocked)'}")
             if choice:
-                self.apply(choice, ev["dst_ip"], ev["process"])
+                self.apply(choice, kind, value, ev["process"])
         except Exception as e:
             log(f"popup error: {e}")
         finally:
@@ -809,7 +1056,14 @@ class Watcher:
                 self.asked[key] = time.time()
 
     def handle(self, ev):
-        key = (ev["dst_ip"], ev["process"])
+        kind, value = self.target(ev)
+        if kind == "ip":
+            try:
+                if not ipaddress.ip_address(value).is_global:
+                    return      # e.g. a blocked DNS query to 127.0.0.53: never offer rules for it
+            except ValueError:
+                return
+        key = (value, ev["process"])
         with self.lock:
             if key in self.open or time.time() - self.asked.get(key, 0) < self.COOLDOWN:
                 return
@@ -871,19 +1125,19 @@ def cmd_watch(args):
 
 def main():
     ap = argparse.ArgumentParser(prog="opensnitch-threatfeeds",
-                                 description="Block threat-feed IPs with OpenSnitch.")
+                                 description="Block threat-feed IPs and domains with OpenSnitch.")
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("update", help="download feeds and refresh lists/rules").set_defaults(fn=cmd_update)
     sub.add_parser("status", help="show feeds, rules and timer state").set_defaults(fn=cmd_status)
-    p = sub.add_parser("check", help="show which feeds list an IP")
+    p = sub.add_parser("check", help="show which feeds list an IP or domain")
     p.add_argument("ip"); p.set_defaults(fn=cmd_check)
-    p = sub.add_parser("allow", help="add an exception for an IP")
+    p = sub.add_parser("allow", help="add an exception for an IP or domain")
     p.add_argument("ip"); p.add_argument("--process", help="only for this program path")
     p.set_defaults(fn=cmd_allow)
-    p = sub.add_parser("block", help="permanently block an IP")
+    p = sub.add_parser("block", help="permanently block an IP or domain")
     p.add_argument("ip"); p.set_defaults(fn=cmd_block)
-    p = sub.add_parser("remove", help="remove exceptions/blocks for an IP")
+    p = sub.add_parser("remove", help="remove exceptions/blocks for an IP or domain")
     p.add_argument("ip"); p.set_defaults(fn=cmd_remove)
     sub.add_parser("defaults", help=argparse.SUPPRESS).set_defaults(
         fn=lambda a: print(json.dumps(DEFAULT_CONFIG, indent=2)))

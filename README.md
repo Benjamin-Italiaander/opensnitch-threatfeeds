@@ -1,7 +1,7 @@
 # opensnitch-threatfeeds
 
-Automatically block connections to IP addresses that appear on public threat
-lists, using the [OpenSnitch](https://github.com/evilsocket/opensnitch)
+Automatically block connections to IP addresses **and domains** that appear on
+public threat lists, using the [OpenSnitch](https://github.com/evilsocket/opensnitch)
 application firewall. Built for **headless Linux servers** (install, forget, it
 keeps blocking), with an optional **Block / Allow popup** for desktops.
 
@@ -22,7 +22,19 @@ keeps blocking), with an optional **Block / Allow popup** for desktops.
 | [blocklist.de](https://www.blocklist.de/) | brute force and attacks on SSH/mail/web | off | – |
 | [FireHOL level 2](https://iplists.firehol.org/?ipset=firehol_level2) | attacks seen in the last 48 hours | off | – |
 | Team Cymru full bogons IPv6 | unallocated IPv6 space (~160,000 entries) | off | – |
+| [Hagezi TIF IPs](https://github.com/hagezi/dns-blocklists#tif) | IPs from the Hagezi threat intelligence feeds (~35k) | off | – |
 | [abuse.ch SSLBL](https://sslbl.abuse.ch/) | malicious TLS infrastructure: **retired, currently empty** | off | – |
+
+**Domain feeds** (rule `001-threatfeed-block-domains`):
+
+| Domain feed | What it lists | Default | Key |
+|---|---|---|---|
+| ThreatFox domains | malware / C2 domains | on | [abuse.ch](https://auth.abuse.ch/) |
+| URLhaus domains | malware download domains | on | [abuse.ch](https://auth.abuse.ch/) |
+| [Hagezi TIF mini](https://github.com/hagezi/dns-blocklists#tif) | threat intelligence feeds: malware, phishing, C2, scam (~135k) | on | – |
+| [OpenPhish](https://openphish.com/) | active phishing sites | on | – |
+| Hagezi TIF medium | larger version (~400k) | off | – |
+| [Phishing Army](https://phishing.army/) | phishing domains (~150k) | off | – |
 
 A feed whose key is not set is skipped automatically. Notes:
 * **Private ranges are always removed.** FireHOL and the bogon lists contain
@@ -31,6 +43,14 @@ A feed whose key is not set is skipped automatically. Notes:
 * **URLhaus** lists malware URLs. Only those whose host is an IP address are
   used. Domains like GitHub or Google Drive are shared by many people and are
   never resolved and blocked.
+* **Domains are blocked at the DNS lookup.** OpenSnitch sees the DNS query
+  for a listed name and denies it, so the name never resolves. It matches the
+  **exact** host name: `evil.example` does not cover `www.evil.example`.
+* **Core services are never blocked by domain:** GitHub, Google, Microsoft,
+  Apple, Cloudflare, Ubuntu/Canonical, Debian, PyPI, Flathub, … and all their
+  subdomains. On user-content platforms (`pages.dev`, `github.io`,
+  `workers.dev`, Google Cloud Storage buckets, …) a single malicious site is
+  blocked, never the platform. Add your own with `exclude_domains`.
 * **GreyNoise** has no free bulk download through its API. Create a block list
   in GreyNoise (free tier available) and set its personal URL as
   `greynoise_block_url`.
@@ -49,15 +69,17 @@ You can add your own feeds too (see [Configuration](#configuration)).
         ▼
  opensnitch-threatfeeds update ──► /etc/opensnitchd/threatfeeds/ips/*.txt   (single IPs)
    downloads + cleans the feeds    /etc/opensnitchd/threatfeeds/nets/*.txt  (CIDR ranges)
+                                   /etc/opensnitchd/threatfeeds/domains/*.txt (host names)
                                           │  OpenSnitch reloads changed lists automatically
                                           ▼
- opensnitchd rules  001-threatfeed-block-ips   deny  dest IP in lists.ips
-                    001-threatfeed-block-nets  deny  dest IP in lists.nets
-                    000-threatfeed-allow-*     your exceptions (checked first)
+ opensnitchd rules  001-threatfeed-block-ips      deny  dest IP in lists.ips
+                    001-threatfeed-block-nets     deny  dest IP in lists.nets
+                    001-threatfeed-block-domains  deny  dest host in lists.domains
+                    000-threatfeed-allow-*        your exceptions (checked first)
 ```
 
-* Every **outgoing** connection from any program to a listed IP is dropped
-  before it is made.
+* Every **outgoing** connection from any program to a listed IP or domain is
+  dropped before it is made.
 * Private, loopback, link-local, multicast and reserved addresses are never
   blocked, and neither is anything in your `exclude` list.
 * If a download fails, the previous list stays active.
@@ -153,10 +175,13 @@ own key (free at <https://auth.abuse.ch/>).
 opensnitch-threatfeeds status                # feeds, counts, last update, rules, timer
 sudo opensnitch-threatfeeds update           # refresh now
 opensnitch-threatfeeds check 1.2.3.4         # which feed lists this IP? (exit code 3 = listed)
+opensnitch-threatfeeds check evil.example    # ... or this domain
 sudo opensnitch-threatfeeds allow 1.2.3.4                          # exception for all programs
 sudo opensnitch-threatfeeds allow 1.2.3.4 --process /usr/bin/curl  # exception for one program
+sudo opensnitch-threatfeeds allow evil.example                     # domain exception
 sudo opensnitch-threatfeeds block 1.2.3.4    # always block, even if no feed lists it
-sudo opensnitch-threatfeeds remove 1.2.3.4   # delete the exceptions/blocks for this IP
+sudo opensnitch-threatfeeds block bad.example
+sudo opensnitch-threatfeeds remove 1.2.3.4   # delete the exceptions/blocks for this IP/domain
 journalctl -u opensnitch-threatfeeds-update  # update log
 ```
 
@@ -176,11 +201,16 @@ journalctl -u opensnitch-threatfeeds-update  # update log
     "spamhaus-drop": true, "spamhaus-dropv6": true, "feodo": true,
     "threatfox": true, "et-compromised": true, "dshield": false, "cins-army": false
   },
+  "domain_feeds": {
+    "threatfox-domains": true, "urlhaus-domains": true, "hagezi-tif-mini": true,
+    "openphish": true, "hagezi-tif-medium": false, "phishing-army": false
+  },
   "custom_feeds": [
     {"id": "my-list", "name": "Company blocklist",
      "url": "https://example.com/blocklist.txt", "format": "plain"}
   ],
-  "exclude": ["203.0.113.0/24"]
+  "exclude": ["203.0.113.0/24"],
+  "exclude_domains": ["intranet.example.com"]
 }
 ```
 
@@ -188,6 +218,10 @@ journalctl -u opensnitch-threatfeeds-update  # update log
   `dshield`.
 * `exclude`: IPs or CIDRs that must never be blocked, for example your own
   servers or a partner network. Any feed entry that overlaps one is dropped.
+* `exclude_domains`: domains that must never be blocked, including their
+  subdomains.
+* `--enable` / `--disable` in the installer work for domain feeds too, e.g.
+  `--enable phishing-army`.
 
 After editing, run `sudo opensnitch-threatfeeds update`.
 
@@ -207,12 +241,12 @@ Then in the OpenSnitch UI set **Preferences → Database → File**, for example
 `~/.config/opensnitch/opensnitch.sqlite3`, and restart the UI. Make sure that
 path is a file, not a folder you created yourself.
 
-When a listed IP is blocked, a dialog shows the program, destination, hostname
+When a listed IP or domain is blocked, a dialog shows the program, destination, hostname
 and the feed that listed it, with three choices:
 
-* **Block**: permanent deny rule for that IP, no more popups for it.
-* **Allow (this app)**: exception for that IP and that program only.
-* **Allow (all apps)**: exception for that IP for every program.
+* **Block**: permanent deny rule for that IP or domain, no more popups for it.
+* **Allow (this app)**: exception for that IP or domain and that program only.
+* **Allow (all apps)**: exception for that IP or domain for every program.
 
 No answer within 2 minutes keeps it blocked and asks again after 15 minutes.
 The popup needs `zenity`.
@@ -238,6 +272,9 @@ sudo ./uninstall.sh --purge  # removes everything (OpenSnitch itself stays insta
   `/etc/opensnitchd/default-config.json` temporarily, or connect an OpenSnitch
   UI to the node.
 * Requires OpenSnitch ≥ 1.5 (for `lists.nets` rules). Tested with 1.6.9.
+* The default domain lists hold about 160,000 names. OpenSnitch keeps them in
+  memory (with all default IP and domain lists, opensnitchd used about 90 MB
+  on the test machine); `hagezi-tif-medium` adds ~400,000 more names.
 * Respect each feed's terms of use. Spamhaus DROP and the abuse.ch feeds are
   free to use. DShield is CC BY-NC-SA.
 

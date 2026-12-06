@@ -199,16 +199,19 @@ if os.path.exists(path):
         cfg = json.load(f)
 for k, v in defaults.items():
     cfg.setdefault(k, v)
-for feed, on in defaults["feeds"].items():   # list every known feed so it is easy to toggle
-    cfg["feeds"].setdefault(feed, on)
+for section in ("feeds", "domain_feeds"):    # list every known feed so it is easy to toggle
+    for feed, on in defaults[section].items():
+        cfg[section].setdefault(feed, on)
 for envname, cfgkey in (("OSTF_KEY", "abusech_auth_key"), ("OSTF_ABUSEIPDB", "abuseipdb_api_key"),
                          ("OSTF_OTX", "otx_api_key"), ("OSTF_GREYNOISE", "greynoise_block_url")):
     if os.environ.get(envname, "").strip():
         cfg[cfgkey] = os.environ[envname].strip()
-for f in filter(None, enable.split(",")):
-    cfg["feeds"][f] = True
-for f in filter(None, disable.split(",")):
-    cfg["feeds"][f] = False
+for names, on in ((enable, True), (disable, False)):
+    for f in filter(None, names.split(",")):
+        section = "domain_feeds" if f in defaults["domain_feeds"] else "feeds"
+        if f not in defaults[section]:
+            print(f"warning: unknown feed {f!r}", file=sys.stderr)
+        cfg[section][f] = on
 fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(cfg, f, indent=2)
