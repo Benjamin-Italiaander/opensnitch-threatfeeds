@@ -33,7 +33,7 @@ import urllib.request
 import zipfile
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 OPENSNITCH_CONFIG = os.environ.get("OSTF_OPENSNITCH_CONFIG", "/etc/opensnitchd/default-config.json")
 CONFIG = os.environ.get("OSTF_CONFIG", "/etc/opensnitch-threatfeeds/config.json")
 LISTS_DIR = os.environ.get("OSTF_LISTS_DIR", "/etc/opensnitchd/threatfeeds")
@@ -144,7 +144,7 @@ FEEDS = {
         "url": "https://dataplane.org/sshpwauth.txt"},
     "sslbl": {
         "name": "abuse.ch SSL Blacklist (retired, currently empty)", "format": "plain", "default": False,
-        "url": "https://sslbl.abuse.ch/blacklist/sslipblacklist.txt"},
+        "url": "https://sslbl.abuse.ch/blacklist/sslipblacklist.txt", "may_be_empty": True},
 }
 
 # Config values that are secrets: masked in logs and error messages.
@@ -252,6 +252,8 @@ DEFAULT_CONFIG = {
     # "merged": OpenSnitch loads one deduplicated list per type (less memory).
     # "per-feed": OpenSnitch loads every feed's list file separately.
     "list_mode": "merged",
+    # warn when a feed has had no successful download for this many hours
+    "stale_hours": 48,
 }
 
 
@@ -403,9 +405,61 @@ def target_process_operator(kind, value, process):
 
 # --------------------------------------------------------------------------- feeds
 
+# Download-limit backoff: after HTTP 429 a URL is not requested again until
+# the limit has reset (abuse.ch: 00:00 UTC; otherwise Retry-After or 6 hours).
+# Failed attempts can count against a quota, so retrying every run only hurts.
+BACKOFF_ENABLED = True
+
+
+def _backoff_file(url):
+    return os.path.join(cache_dir(), "backoff-" + hashlib.sha256(url.encode()).hexdigest()[:16])
+
+
+def backoff_until(url):
+    if not BACKOFF_ENABLED:
+        return None
+    try:
+        with open(_backoff_file(url)) as f:
+            until = datetime.strptime(f.read().strip(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (OSError, ValueError):
+        return None
+    return until if until > datetime.now(timezone.utc) else None
+
+
+def set_backoff(url, retry_after=None):
+    if not BACKOFF_ENABLED:
+        return None
+    now = datetime.now(timezone.utc)
+    try:
+        until = now + timedelta(seconds=min(int(retry_after), 86400))
+    except (TypeError, ValueError):
+        if (urllib.parse.urlsplit(url).hostname or "").endswith("abuse.ch"):
+            until = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+        else:
+            until = now + timedelta(hours=6)
+    try:
+        os.makedirs(cache_dir(), exist_ok=True)
+        with open(_backoff_file(url), "w") as f:
+            f.write(until.strftime("%Y-%m-%dT%H:%M:%SZ") + "\n")
+    except OSError:
+        pass
+    return until
+
+
+class DownloadLimitWait(RuntimeError):
+    """The source's download limit was reached earlier; waiting for the reset."""
+
+
+def check_backoff(url):
+    until = backoff_until(url)
+    if until:
+        raise DownloadLimitWait(f"download limit reached earlier; next try after {until:%Y-%m-%d %H:%M} UTC")
+
+
 def fetch(url, headers=None):
     """Single attempt on purpose: several sources have daily download quotas
     that count partial and failed downloads too."""
+    check_backoff(url)
     req = urllib.request.Request(url, headers=dict(headers or {}, **{"User-Agent": f"opensnitch-threatfeeds/{VERSION}"}))
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
@@ -415,6 +469,10 @@ def fetch(url, headers=None):
             detail = e.read(300).decode("utf-8", "replace").strip()
         except Exception:
             detail = ""
+        if e.code == 429:
+            until = set_backoff(url, e.headers.get("Retry-After"))
+            if until:
+                detail += f" (no new attempt before {until:%Y-%m-%d %H:%M} UTC)"
         raise RuntimeError(f"HTTP {e.code} {detail}".strip()) from None
 
 
@@ -727,6 +785,7 @@ def cmd_update(args):
                 if entries is None:
                     log(f"[keep] {key}: {how}")
                     continue
+                record_download(key)
                 how = f" [{how}]"
             else:
                 min_h = feed.get("min_hours")
@@ -736,8 +795,13 @@ def cmd_update(args):
                         log(f"[keep] {key}: downloaded {cstamp}, next download after {min_h:g} h")
                         continue
                 entries = download(feed, fill(feed["url"]), cfg)
+                if entries:
+                    record_download(key)
                 if min_h and entries:
                     write_cache(key, entries, datetime.now(timezone.utc).strftime(CACHE_STAMP))
+        except DownloadLimitWait as e:
+            log(f"[wait] {key}: {e} (keeping previous list)")
+            continue
         except Exception as e:
             failures += 1
             msg = mask(cfg, str(e))
@@ -766,6 +830,7 @@ def cmd_update(args):
     failures += update_domains(cfg, stamp)
     write_merged()
     ensure_block_rules(cfg)
+    report_stale(cfg)
     return 1 if failures else 0
 
 
@@ -847,7 +912,11 @@ def update_domains(cfg, stamp):
                 if not domains:
                     raise ValueError("feed returned no domains")
                 write_domain_cache(cname, domains)
+                record_download(key)
                 how = ""
+        except DownloadLimitWait as e:
+            log(f"[wait] {key}: {e} (keeping previous list)")
+            continue
         except Exception as e:
             failures += 1
             log(f"[fail] {key}: {type(e).__name__}: {mask(cfg, str(e))} (keeping previous list)")
@@ -895,6 +964,75 @@ def domain_feeds_listing(domain):
         if domain in entries:
             hits.append(DOMAIN_FEEDS.get(fn[:-4], {}).get("name", fn[:-4]))
     return hits
+
+
+# --------------------------------------------------------------------------- staleness
+
+def _downloads_file():
+    return os.path.join(cache_dir(), "last-download.json")
+
+
+def last_downloads():
+    try:
+        with open(_downloads_file()) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def record_download(key):
+    """Remember when a feed was last downloaded successfully."""
+    d = last_downloads()
+    d[key] = datetime.now(timezone.utc).strftime(CACHE_STAMP)
+    os.makedirs(cache_dir(), exist_ok=True)
+    tmp = _downloads_file() + f".{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=1, sort_keys=True)
+    os.replace(tmp, _downloads_file())
+
+
+def parse_stamp(text):
+    for fmt in (CACHE_STAMP, "%Y-%m-%d %H:%M UTC"):
+        try:
+            return datetime.strptime(text or "", fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def feed_freshness(cfg):
+    """{feed: (last successful download as datetime or None, stale?)} for the
+    enabled feeds whose key is set. Feeds from before this was tracked fall
+    back to the 'updated' header of their list file."""
+    known = last_downloads()
+    limit = float(cfg.get("stale_hours") or 0)
+    now = datetime.now(timezone.utc)
+    out = {}
+    feeds = [(k, f, [os.path.join(ips_dir(), k + ".txt"), os.path.join(nets_dir(), k + ".txt")])
+             for k, f in all_feeds(cfg).items() if f["enabled"]]
+    feeds += [(k, f, [os.path.join(domains_dir(), k + ".txt")])
+              for k, f in DOMAIN_FEEDS.items() if cfg["domain_feeds"].get(k)]
+    for key, feed, paths in feeds:
+        if feed.get("needs") and not cfg.get(feed["needs"]):
+            continue
+        when = parse_stamp(known.get(key))
+        if when is None:
+            for path in paths:
+                if os.path.exists(path):
+                    when = parse_stamp(read_list(path)[0])
+                    break
+        stale = bool(limit) and (when is None or (now - when).total_seconds() / 3600 > limit)
+        out[key] = (when, stale)
+    return out
+
+
+def report_stale(cfg):
+    stale = [(k, w) for k, (w, s) in feed_freshness(cfg).items() if s]
+    for key, when in stale:
+        ago = f"{(datetime.now(timezone.utc) - when).total_seconds() / 3600:.0f} h ago ({when:%Y-%m-%d %H:%M} UTC)" \
+            if when else "never"
+        log(f"[STALE] {key}: last successful download {ago} - check the feed URL / key")
+    return len(stale)
 
 
 # --------------------------------------------------------------------------- merged lists
@@ -961,6 +1099,36 @@ def cmd_merge(args):
     log(f"list_mode: {list_mode(cfg)} (OpenSnitch loads "
         f"{'the merged lists' if list_mode(cfg) == 'merged' else 'the per-feed lists'})")
     return 0
+
+
+def cmd_check_feeds(args):
+    """Download every feed that needs no key and report whether it still
+    works. Used by the weekly GitHub Actions job (exit code 1 = a feed broke)."""
+    global BACKOFF_ENABLED
+    BACKOFF_ENABLED = False
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    items = [("ip", k, f) for k, f in FEEDS.items()] + [("domain", k, f) for k, f in DOMAIN_FEEDS.items()]
+    bad, checked = [], 0
+    for kind, key, feed in items:
+        if feed.get("needs") or "{" in feed["url"]:
+            log(f"SKIP {kind:6} {key:24} needs {feed.get('needs') or 'a key'}")
+            continue
+        checked += 1
+        try:
+            if kind == "ip":
+                n = len(download(feed, feed["url"], cfg))
+            else:
+                n = len({d for d in DOMAIN_PARSERS[feed["format"]](fetch(feed["url"])) if d})
+            ok, msg = n > 0 or bool(feed.get("may_be_empty")), f"{n} entries"
+        except Exception as e:
+            ok = bool(feed.get("may_be_empty")) and "no entries" in str(e)
+            msg = f"{type(e).__name__}: {str(e)[:200]}"
+        if not ok:
+            bad.append(key)
+        log(f"{'OK  ' if ok else 'FAIL'} {kind:6} {key:24} {msg}  {feed['url']}")
+    log("")
+    log(f"{checked - len(bad)} of {checked} feeds OK" + (f"; broken: {', '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
 
 
 # --------------------------------------------------------------------------- inspection
@@ -1038,7 +1206,10 @@ def cmd_status(args):
     log(f"update timer:  {systemctl('is-active', 'opensnitch-threatfeeds-update.timer')}"
         + (f" (next: {nxt})" if nxt and nxt != "?" else ""))
     log("")
-    log(f"{'feed':18} {'enabled':8} {'IPs':>7} {'nets':>6}  updated")
+    fresh = feed_freshness(cfg)
+    when = lambda k: (f"{fresh[k][0]:%Y-%m-%d %H:%M} UTC" if fresh.get(k, (None,))[0] else "-") + \
+        ("  STALE" if fresh.get(k, (None, False))[1] else "")
+    log(f"{'feed':18} {'enabled':8} {'IPs':>7} {'nets':>6}  last download")
     counts = {}
     for sub, key, path in list_files():
         upd, entries = read_list(path)
@@ -1051,9 +1222,9 @@ def cmd_status(args):
         if feed.get("needs") and not cfg.get(feed["needs"]):
             note = f"  (needs {feed['needs']})"
         log(f"{key:18} {'yes' if feed['enabled'] else 'no':8} {c['ips']:>7} {c['nets']:>6}  "
-            f"{c['updated'] or '-'}{note}")
+            f"{when(key) if feed['enabled'] else '-'}{note}")
     log("")
-    log(f"{'domain feed':18} {'enabled':8} {'domains':>8}  updated")
+    log(f"{'domain feed':18} {'enabled':8} {'domains':>8}  last download")
     for key, feed in DOMAIN_FEEDS.items():
         path = os.path.join(domains_dir(), key + ".txt")
         upd, n = None, 0
@@ -1061,7 +1232,8 @@ def cmd_status(args):
             upd, entries = read_domain_list(path)
             n = len(entries)
         note = f"  (needs {feed['needs']})" if feed.get("needs") and not cfg.get(feed["needs"]) else ""
-        log(f"{key:18} {'yes' if cfg['domain_feeds'].get(key) else 'no':8} {n:>8}  {upd or '-'}{note}")
+        log(f"{key:18} {'yes' if cfg['domain_feeds'].get(key) else 'no':8} {n:>8}  "
+            f"{when(key) if cfg['domain_feeds'].get(key) else '-'}{note}")
     log("")
     for suffix in ("ips", "nets", "domains"):
         p = os.path.join(rules_dir(), f"{BLOCK_PREFIX}-{suffix}.json")
@@ -1303,6 +1475,7 @@ def main():
     sub.add_parser("update", help="download feeds and refresh lists/rules").set_defaults(fn=cmd_update)
     sub.add_parser("status", help="show feeds, rules and timer state").set_defaults(fn=cmd_status)
     sub.add_parser("merge", help="rebuild the merged, deduplicated lists").set_defaults(fn=cmd_merge)
+    sub.add_parser("check-feeds", help="test that every keyless feed still downloads").set_defaults(fn=cmd_check_feeds)
     p = sub.add_parser("check", help="show which feeds list an IP or domain")
     p.add_argument("ip"); p.set_defaults(fn=cmd_check)
     p = sub.add_parser("allow", help="add an exception for an IP or domain")

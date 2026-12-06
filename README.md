@@ -151,11 +151,16 @@ sudo ./install.sh
 > 20.04, Debian 10/11, RHEL 8), download the tarball instead:
 >
 > ```bash
+> # a fixed release (see CHANGELOG.md):
+> curl -fsSL https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds/archive/refs/tags/v1.1.0.tar.gz | tar xz
+> cd opensnitch-threatfeeds-1.1.0 && sudo ./install.sh
+> # or the latest code:
 > curl -fsSL https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds/archive/refs/heads/main.tar.gz | tar xz
 > cd opensnitch-threatfeeds-main && sudo ./install.sh
 > ```
 >
 > To upgrade, download the tarball again and re-run `install.sh`.
+> `opensnitch-threatfeeds --version` shows the installed version.
 
 ### With ThreatFox (recommended)
 
@@ -212,16 +217,37 @@ The tool therefore:
 * fetches the **full** export at most once every 24 hours;
 * merges the small **recent** export in between, at most every ~6 hours;
 * never retries ThreatFox downloads;
-* keeps the last good copy when a download is refused (HTTP 429).
+* keeps the last good copy when a download is refused (HTTP 429);
+* after a refusal, does not request that file again until the limit resets
+  (00:00 UTC for abuse.ch; for other sources the server's `Retry-After`, or
+  6 hours). This applies to every feed. The log shows `[wait]`, and it does
+  not count as a failure.
 
 The quota may apply per Auth-Key. If many machines share one key, they compete
 for the same 4 downloads a day. For more than about 3 machines, give each its
 own key (free at <https://auth.abuse.ch/>).
 
+## Keeping the feeds healthy
+
+Feeds die, move or change format without notice. Two things catch that:
+
+* **Stale warning.** If a feed has had no successful download for
+  `stale_hours` (default 48), every run logs `[STALE] <feed>: last successful
+  download … ago` and `status` marks the feed `STALE`. Usually the URL
+  changed or a key expired.
+* **Weekly check on GitHub.** `.github/workflows/feed-health.yml` runs
+  `opensnitch-threatfeeds check-feeds` every Monday. It downloads every feed that
+  needs no key and opens an issue (or comments on the open one) when a feed is
+  broken. Run it yourself any time:
+
+  ```bash
+  opensnitch-threatfeeds check-feeds     # exit code 1 = a feed is broken
+  ```
+
 ## Usage
 
 ```bash
-opensnitch-threatfeeds status                # feeds, counts, last update, rules, timer
+opensnitch-threatfeeds status                # feeds, counts, last download (STALE), rules, timer
 sudo opensnitch-threatfeeds update           # refresh now
 sudo opensnitch-threatfeeds merge            # rebuild the merged list only
 opensnitch-threatfeeds check 1.2.3.4         # which feed lists this IP? (exit code 3 = listed)
@@ -261,7 +287,8 @@ journalctl -u opensnitch-threatfeeds-update  # update log
   ],
   "exclude": ["203.0.113.0/24"],
   "exclude_domains": ["intranet.example.com"],
-  "list_mode": "merged"
+  "list_mode": "merged",
+  "stale_hours": 48
 }
 ```
 
