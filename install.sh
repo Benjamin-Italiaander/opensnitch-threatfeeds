@@ -20,6 +20,9 @@ OS_CONF="/etc/opensnitchd/default-config.json"
 MIN_OPENSNITCH="1.5.0"
 
 KEY="${ABUSECH_AUTH_KEY:-}"
+ABUSEIPDB_KEY="${ABUSEIPDB_API_KEY:-}"
+OTX_KEY="${OTX_API_KEY:-}"
+GREYNOISE_URL="${GREYNOISE_BLOCK_URL:-}"
 DESKTOP_USER=""
 INSTALL_OPENSNITCH=1
 RUN_UPDATE=1
@@ -32,7 +35,10 @@ Usage: sudo ./install.sh [options]
 
   --key KEY               abuse.ch Auth-Key (enables ThreatFox). Prefer --key-file or the
                           ABUSECH_AUTH_KEY environment variable (keeps it out of shell history).
-  --key-file FILE         read the abuse.ch Auth-Key from FILE
+  --key-file FILE         read the abuse.ch Auth-Key from FILE (ThreatFox + URLhaus)
+  --abuseipdb-key-file F  AbuseIPDB API key (or env ABUSEIPDB_API_KEY)
+  --otx-key-file FILE     AlienVault OTX API key (or env OTX_API_KEY)
+  --greynoise-url-file F  GreyNoise Block personal list URL (or env GREYNOISE_BLOCK_URL)
   --enable FEED           enable a feed (repeatable), e.g. --enable dshield
   --disable FEED          disable a feed (repeatable)
   --desktop USER          also install the Block/Allow popup service for desktop USER
@@ -49,6 +55,9 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --key) KEY="${2:?--key needs a value}"; shift 2 ;;
         --key-file) KEY="$(tr -d '[:space:]' < "${2:?--key-file needs a path}")"; shift 2 ;;
+        --abuseipdb-key-file) ABUSEIPDB_KEY="$(tr -d '[:space:]' < "${2:?}")"; shift 2 ;;
+        --otx-key-file) OTX_KEY="$(tr -d '[:space:]' < "${2:?}")"; shift 2 ;;
+        --greynoise-url-file) GREYNOISE_URL="$(tr -d '[:space:]' < "${2:?}")"; shift 2 ;;
         --enable) ENABLE_FEEDS+=("${2:?}"); shift 2 ;;
         --disable) DISABLE_FEEDS+=("${2:?}"); shift 2 ;;
         --desktop) DESKTOP_USER="${2:?--desktop needs a user name}"; shift 2 ;;
@@ -180,7 +189,7 @@ if [[ -z "$KEY" && -n "$DESKTOP_USER" && ! -f "$DESTDIR$CONF" ]]; then
         [[ -n "$KEY" ]] && say "Imported abuse.ch key from $OLD_CONF"
     fi
 fi
-OSTF_DEFAULTS="$(python3 -I "$SRC_DIR/opensnitch-threatfeeds" defaults)" OSTF_KEY="$KEY" python3 -I - "$DESTDIR$CONF" "$(IFS=,; echo "${ENABLE_FEEDS[*]-}")" "$(IFS=,; echo "${DISABLE_FEEDS[*]-}")" <<'PY'
+OSTF_DEFAULTS="$(python3 -I "$SRC_DIR/opensnitch-threatfeeds" defaults)" OSTF_KEY="$KEY" OSTF_ABUSEIPDB="$ABUSEIPDB_KEY" OSTF_OTX="$OTX_KEY" OSTF_GREYNOISE="$GREYNOISE_URL" python3 -I - "$DESTDIR$CONF" "$(IFS=,; echo "${ENABLE_FEEDS[*]-}")" "$(IFS=,; echo "${DISABLE_FEEDS[*]-}")" <<'PY'
 import json, os, sys
 path, enable, disable = sys.argv[1], sys.argv[2], sys.argv[3]
 defaults = json.loads(os.environ["OSTF_DEFAULTS"])
@@ -192,8 +201,10 @@ for k, v in defaults.items():
     cfg.setdefault(k, v)
 for feed, on in defaults["feeds"].items():   # list every known feed so it is easy to toggle
     cfg["feeds"].setdefault(feed, on)
-if os.environ.get("OSTF_KEY"):
-    cfg["abusech_auth_key"] = os.environ["OSTF_KEY"].strip()
+for envname, cfgkey in (("OSTF_KEY", "abusech_auth_key"), ("OSTF_ABUSEIPDB", "abuseipdb_api_key"),
+                         ("OSTF_OTX", "otx_api_key"), ("OSTF_GREYNOISE", "greynoise_block_url")):
+    if os.environ.get(envname, "").strip():
+        cfg[cfgkey] = os.environ[envname].strip()
 for f in filter(None, enable.split(",")):
     cfg["feeds"][f] = True
 for f in filter(None, disable.split(",")):

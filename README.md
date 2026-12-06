@@ -5,14 +5,39 @@ lists, using the [OpenSnitch](https://github.com/evilsocket/opensnitch)
 application firewall. Built for **headless Linux servers** (install, forget, it
 keeps blocking), with an optional **Block / Allow popup** for desktops.
 
-| Feed | What it lists | Default |
-|---|---|---|
-| [Spamhaus DROP](https://www.spamhaus.org/blocklists/do-not-route-or-peer/) (IPv4 + IPv6) | hijacked / criminal netblocks | on |
-| [abuse.ch ThreatFox](https://threatfox.abuse.ch/) | malware C2 / payload IPs (needs free Auth-Key) | on |
-| [abuse.ch Feodo Tracker](https://feodotracker.abuse.ch/) | botnet C2 servers | on |
-| [Emerging Threats compromised](https://rules.emergingthreats.net/blockrules/) | known compromised hosts | on |
-| [DShield block list](https://feeds.dshield.org/block.txt) | top attacking /24s (mostly inbound scanners) | off |
-| [CINS Army](https://cinsscore.com/) | poor-reputation IPs (mostly inbound attackers) | off |
+| Feed | What it lists | Default | Key |
+|---|---|---|---|
+| [Spamhaus DROP](https://www.spamhaus.org/blocklists/do-not-route-or-peer/) (IPv4 + IPv6) | criminally controlled networks | on | – |
+| [abuse.ch ThreatFox](https://threatfox.abuse.ch/) | malware IOCs and C2 servers | on | [abuse.ch](https://auth.abuse.ch/) |
+| [abuse.ch URLhaus](https://urlhaus.abuse.ch/) | hosts serving malware right now (only URLs with an IP address as host) | on | [abuse.ch](https://auth.abuse.ch/) |
+| [abuse.ch Feodo Tracker](https://feodotracker.abuse.ch/) | botnet C2 servers | on | – |
+| [Emerging Threats](https://rules.emergingthreats.net/blockrules/) | known compromised hosts | on | – |
+| [FireHOL level 1](https://iplists.firehol.org/?ipset=firehol_level1) | aggregated lists, minimum false positives | on | – |
+| [Team Cymru full bogons](https://www.team-cymru.org/bogon-reference.html) IPv4 | unallocated address space | on | – |
+| [AbuseIPDB](https://www.abuseipdb.com/) | community-reported abusive IPs (confidence ≥ 90) | on | [free key](https://www.abuseipdb.com/account/api) |
+| [AlienVault OTX](https://otx.alienvault.com/) | IPs from your subscribed pulses (last 30 days) | on | [free key](https://otx.alienvault.com/settings) |
+| [GreyNoise Block](https://viz.greynoise.io/) | internet scanners, from your own GreyNoise block list | on | your list URL |
+| [DShield block list](https://feeds.dshield.org/block.txt) | top attacking /24s (mostly inbound scanners) | off | – |
+| [CINS Army](https://cinsscore.com/) | poor-reputation IPs (mostly inbound attackers) | off | – |
+| [blocklist.de](https://www.blocklist.de/) | brute force and attacks on SSH/mail/web | off | – |
+| [FireHOL level 2](https://iplists.firehol.org/?ipset=firehol_level2) | attacks seen in the last 48 hours | off | – |
+| Team Cymru full bogons IPv6 | unallocated IPv6 space (~160,000 entries) | off | – |
+| [abuse.ch SSLBL](https://sslbl.abuse.ch/) | malicious TLS infrastructure: **retired, currently empty** | off | – |
+
+A feed whose key is not set is skipped automatically. Notes:
+* **Private ranges are always removed.** FireHOL and the bogon lists contain
+  private ranges (10/8, 192.168/16, 100.64/10 used by Tailscale, ...). They
+  are always dropped, so your LAN, VPN and Docker networks are never blocked.
+* **URLhaus** lists malware URLs. Only those whose host is an IP address are
+  used. Domains like GitHub or Google Drive are shared by many people and are
+  never resolved and blocked.
+* **GreyNoise** has no free bulk download through its API. Create a block list
+  in GreyNoise (free tier available) and set its personal URL as
+  `greynoise_block_url`.
+* **Download limits are respected:**
+  * AbuseIPDB: at most every 5.5 hours; the free tier allows 5 a day.
+  * URLhaus and OTX: every 12 hours.
+  * ThreatFox: see [below](#threatfox-download-quota).
 
 You can add your own feeds too (see [Configuration](#configuration)).
 
@@ -100,6 +125,9 @@ Re-running the installer keeps your config, key and exceptions.
 | Option | Meaning |
 |---|---|
 | `--key-file FILE` / `--key KEY` | abuse.ch Auth-Key (or env `ABUSECH_AUTH_KEY`) |
+| `--abuseipdb-key-file FILE` | AbuseIPDB API key (or env `ABUSEIPDB_API_KEY`) |
+| `--otx-key-file FILE` | AlienVault OTX API key (or env `OTX_API_KEY`) |
+| `--greynoise-url-file FILE` | your GreyNoise Block list URL (or env `GREYNOISE_BLOCK_URL`) |
 | `--enable FEED` / `--disable FEED` | toggle feeds, e.g. `--enable dshield` (repeatable) |
 | `--desktop USER` | also install the Block/Allow popup for a desktop user |
 | `--no-opensnitch-install` | fail instead of installing OpenSnitch |
@@ -139,6 +167,11 @@ journalctl -u opensnitch-threatfeeds-update  # update log
 ```json
 {
   "abusech_auth_key": "",
+  "abuseipdb_api_key": "",
+  "abuseipdb_confidence": 90,
+  "otx_api_key": "",
+  "otx_days": 30,
+  "greynoise_block_url": "",
   "feeds": {
     "spamhaus-drop": true, "spamhaus-dropv6": true, "feodo": true,
     "threatfox": true, "et-compromised": true, "dshield": false, "cins-army": false
@@ -157,6 +190,12 @@ journalctl -u opensnitch-threatfeeds-update  # update log
   servers or a partner network. Any feed entry that overlaps one is dropped.
 
 After editing, run `sudo opensnitch-threatfeeds update`.
+
+> **Don't edit the `001-threatfeed-block-*` rules in the OpenSnitch UI.**
+> Saving a `lists` rule in the UI rule editor can silently turn it into an
+> *allow* rule. Each update checks both rules and restores `deny` (with a
+> warning in the log), and `opensnitch-threatfeeds status` shows their action.
+> Make exceptions with `opensnitch-threatfeeds allow IP` or the popup instead.
 
 ## Desktop mode: Block / Allow popup
 
