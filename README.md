@@ -105,6 +105,20 @@ Re-running the installer keeps your config, key and exceptions.
 | `--no-opensnitch-install` | fail instead of installing OpenSnitch |
 | `--no-update` | don't download the feeds now; the timer will do it |
 
+### ThreatFox download quota
+
+abuse.ch lets each export file be downloaded about **4 times its size per day**
+(partial and cancelled downloads count too), and the limit resets at 00:00 UTC.
+The tool therefore:
+* fetches the **full** export at most once every 24 hours;
+* merges the small **recent** export in between, at most every ~6 hours;
+* never retries ThreatFox downloads;
+* keeps the last good copy when a download is refused (HTTP 429).
+
+The quota may apply per Auth-Key. If many machines share one key, they compete
+for the same 4 downloads a day. For more than about 3 machines, give each its
+own key (free at <https://auth.abuse.ch/>).
+
 ## Usage
 
 ```bash
