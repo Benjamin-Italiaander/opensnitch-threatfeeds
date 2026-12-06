@@ -1,0 +1,25 @@
+[Unit]
+Description=Update OpenSnitch threat-feed IP lists (Spamhaus DROP, ThreatFox, Feodo, ET)
+Documentation=https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds
+Wants=network-online.target
+After=network-online.target opensnitch.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/opensnitch-threatfeeds update
+Nice=10
+# Hardening: the updater only needs to write the OpenSnitch rules/lists and its config.
+ProtectSystem=strict
+ReadWritePaths=@READWRITE_PATHS@
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

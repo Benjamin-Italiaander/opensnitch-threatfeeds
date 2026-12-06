@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh OpenSnitch threat feeds every 6 hours
+Documentation=https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+# User unit (desktop only): Block/Allow popups for blocked threat-feed connections.
+[Unit]
+Description=Block/Allow popups for connections to threat-feed IPs (OpenSnitch)
+Documentation=https://github.com/Benjamin-Italiaander/opensnitch-threatfeeds
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/opensnitch-threatfeeds watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
