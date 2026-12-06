@@ -22,7 +22,7 @@ keeps blocking), with an optional **Block / Allow popup** for desktops.
 | [blocklist.de](https://www.blocklist.de/) | brute force and attacks on SSH/mail/web | off | – |
 | [FireHOL level 2](https://iplists.firehol.org/?ipset=firehol_level2) | attacks seen in the last 48 hours | off | – |
 | Team Cymru full bogons IPv6 | unallocated IPv6 space (~160,000 entries) | off | – |
-| [Hagezi TIF IPs](https://github.com/hagezi/dns-blocklists#tif) | IPs from the Hagezi threat intelligence feeds (~35k) | off | – |
+| [Hagezi TIF IPs](https://github.com/hagezi/dns-blocklists#tif) | IPs from the Hagezi threat intelligence feeds (~35k) | on | – |
 | [abuse.ch SSLBL](https://sslbl.abuse.ch/) | malicious TLS infrastructure: **retired, currently empty** | off | – |
 
 **Domain feeds** (rule `001-threatfeed-block-domains`):
@@ -33,8 +33,8 @@ keeps blocking), with an optional **Block / Allow popup** for desktops.
 | URLhaus domains | malware download domains | on | [abuse.ch](https://auth.abuse.ch/) |
 | [Hagezi TIF mini](https://github.com/hagezi/dns-blocklists#tif) | threat intelligence feeds: malware, phishing, C2, scam (~135k) | on | – |
 | [OpenPhish](https://openphish.com/) | active phishing sites | on | – |
-| Hagezi TIF medium | larger version (~400k) | off | – |
-| [Phishing Army](https://phishing.army/) | phishing domains (~150k) | off | – |
+| Hagezi TIF medium | larger version (~400k) | on | – |
+| [Phishing Army](https://phishing.army/) | phishing domains (~150k) | on | – |
 
 A feed whose key is not set is skipped automatically. Notes:
 * **Private ranges are always removed.** FireHOL and the bogon lists contain
@@ -203,7 +203,7 @@ journalctl -u opensnitch-threatfeeds-update  # update log
   },
   "domain_feeds": {
     "threatfox-domains": true, "urlhaus-domains": true, "hagezi-tif-mini": true,
-    "openphish": true, "hagezi-tif-medium": false, "phishing-army": false
+    "openphish": true, "hagezi-tif-medium": true, "phishing-army": true
   },
   "custom_feeds": [
     {"id": "my-list", "name": "Company blocklist",
@@ -272,9 +272,10 @@ sudo ./uninstall.sh --purge  # removes everything (OpenSnitch itself stays insta
   `/etc/opensnitchd/default-config.json` temporarily, or connect an OpenSnitch
   UI to the node.
 * Requires OpenSnitch ≥ 1.5 (for `lists.nets` rules). Tested with 1.6.9.
-* The default domain lists hold about 160,000 names. OpenSnitch keeps them in
-  memory (with all default IP and domain lists, opensnitchd used about 90 MB
-  on the test machine); `hagezi-tif-medium` adds ~400,000 more names.
+* The default domain lists hold about 550,000 names. OpenSnitch keeps them in
+  memory: with all default IP and domain lists, opensnitchd used about 130 MB
+  on the test machine. On small servers, disable the big lists, e.g.
+  `--disable hagezi-tif-medium --disable phishing-army` (about 90 MB).
 * Respect each feed's terms of use. Spamhaus DROP and the abuse.ch feeds are
   free to use. DShield is CC BY-NC-SA.
 
